@@ -4,13 +4,22 @@
     {
       "Sid": "ListBucketForBackupSet",
       "Effect": "Allow",
-      "Action": ["s3:ListBucket", "s3:GetBucketLocation"],
+      "Action": [
+        "s3:ListBucket",
+        "s3:ListBucketVersions",
+        "s3:GetBucketLocation"
+      ],
       "Resource": "arn:aws:s3:::YOUR_BUCKET"
     },
     {
       "Sid": "ReadWriteBackupSetObjects",
       "Effect": "Allow",
-      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject",
+        "s3:DeleteObject",
+        "s3:DeleteObjectVersion"
+      ],
       "Resource": "arn:aws:s3:::YOUR_BUCKET/YOUR_PREFIX/*"
     }
   ]

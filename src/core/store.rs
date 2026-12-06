@@ -30,6 +30,27 @@ pub struct ObjectPage {
     pub next: Option<String>,
 }
 
+/// One object version from a versioned bucket. Delete markers are returned as
+/// versions too: they hide the previous object version but do not remove it.
+#[derive(Debug, Clone)]
+pub struct ObjectVersion {
+    pub key: String,
+    pub version_id: String,
+    pub is_delete_marker: bool,
+    pub is_latest: bool,
+    pub size: u64,
+}
+
+/// One page of `ListObjectVersions`. The `next_*` markers are passed back to
+/// `list_versions_page` to fetch the following page.
+#[derive(Debug, Clone, Default)]
+pub struct VersionPage {
+    pub versions: Vec<ObjectVersion>,
+    pub next_key_marker: Option<String>,
+    pub next_version_id_marker: Option<String>,
+    pub is_truncated: bool,
+}
+
 pub trait BlobStore: Send + Sync {
     fn put(&self, key: &str, data: &[u8]) -> Result<()>;
     fn get(&self, key: &str) -> Result<Vec<u8>>;
@@ -101,6 +122,25 @@ pub trait BlobStore: Send + Sync {
             deleted += 1;
         }
         Ok(deleted)
+    }
+
+    /// List object versions (including delete markers) under `prefix`. Stores
+    /// without version history return an empty page by default.
+    fn list_versions_page(
+        &self,
+        _prefix: &str,
+        _key_marker: Option<&str>,
+        _version_id_marker: Option<&str>,
+        _max_keys: u32,
+    ) -> Result<VersionPage> {
+        Ok(VersionPage::default())
+    }
+
+    /// Permanently remove one object version by version ID. Removing a delete
+    /// marker makes the previous version current again. Stores without
+    /// versioning fall back to a normal delete.
+    fn delete_version(&self, key: &str, _version_id: &str) -> Result<()> {
+        self.delete(key)
     }
 
     fn describe(&self) -> String;
@@ -781,6 +821,74 @@ impl BlobStore for S3Store {
         Ok(deleted)
     }
 
+    fn list_versions_page(
+        &self,
+        prefix: &str,
+        key_marker: Option<&str>,
+        version_id_marker: Option<&str>,
+        max_keys: u32,
+    ) -> Result<VersionPage> {
+        let mut query = vec![
+            ("versions".to_string(), String::new()),
+            ("max-keys".to_string(), max_keys.clamp(1, 1000).to_string()),
+        ];
+        if !prefix.is_empty() {
+            query.push(("prefix".to_string(), prefix.to_string()));
+        }
+        if let Some(marker) = key_marker.filter(|value| !value.is_empty()) {
+            query.push(("key-marker".to_string(), marker.to_string()));
+        }
+        if let Some(marker) = version_id_marker.filter(|value| !value.is_empty()) {
+            query.push(("version-id-marker".to_string(), marker.to_string()));
+        }
+        let response = self.execute("GET", "", &query, None, &[])?;
+        if response.status != 200 {
+            return Err(self.describe_error(
+                "list versions",
+                prefix,
+                response.status,
+                &response.body,
+            ));
+        }
+        let text = String::from_utf8_lossy(&response.body);
+        let parsed: ListVersionsResult = quick_xml::de::from_str(&text)
+            .map_err(|e| BackupError::S3(format!("parsing ListObjectVersions: {e}")))?;
+        let mut versions =
+            Vec::with_capacity(parsed.versions.len() + parsed.delete_markers.len());
+        versions.extend(parsed.versions.into_iter().map(|version| ObjectVersion {
+            key: version.key,
+            version_id: version.version_id,
+            is_delete_marker: false,
+            is_latest: version.is_latest,
+            size: version.size,
+        }));
+        versions.extend(parsed.delete_markers.into_iter().map(|marker| ObjectVersion {
+            key: marker.key,
+            version_id: marker.version_id,
+            is_delete_marker: true,
+            is_latest: marker.is_latest,
+            size: 0,
+        }));
+        Ok(VersionPage {
+            versions,
+            next_key_marker: parsed.next_key_marker.filter(|value| !value.is_empty()),
+            next_version_id_marker: parsed
+                .next_version_id_marker
+                .filter(|value| !value.is_empty()),
+            is_truncated: parsed.is_truncated,
+        })
+    }
+
+    fn delete_version(&self, key: &str, version_id: &str) -> Result<()> {
+        let query = vec![("versionId".to_string(), version_id.to_string())];
+        let response = self.execute("DELETE", key, &query, None, &[])?;
+        if (200..300).contains(&response.status) || response.status == 404 {
+            Ok(())
+        } else {
+            Err(self.describe_error("DELETE version", key, response.status, &response.body))
+        }
+    }
+
     fn head(&self, key: &str) -> Result<Option<ObjectInfo>> {
         let response = self.execute("HEAD", key, &[], None, &[])?;
         match response.status {
@@ -855,6 +963,42 @@ struct ListPage {
     objects: Vec<ObjectInfo>,
     next: Option<String>,
     is_truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListVersionsResult {
+    #[serde(rename = "Version", default)]
+    versions: Vec<ListVersionEntry>,
+    #[serde(rename = "DeleteMarker", default)]
+    delete_markers: Vec<ListDeleteMarker>,
+    #[serde(rename = "NextKeyMarker", default)]
+    next_key_marker: Option<String>,
+    #[serde(rename = "NextVersionIdMarker", default)]
+    next_version_id_marker: Option<String>,
+    #[serde(rename = "IsTruncated", default)]
+    is_truncated: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListVersionEntry {
+    #[serde(rename = "Key")]
+    key: String,
+    #[serde(rename = "VersionId", default)]
+    version_id: String,
+    #[serde(rename = "IsLatest", default)]
+    is_latest: bool,
+    #[serde(rename = "Size", default)]
+    size: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListDeleteMarker {
+    #[serde(rename = "Key")]
+    key: String,
+    #[serde(rename = "VersionId", default)]
+    version_id: String,
+    #[serde(rename = "IsLatest", default)]
+    is_latest: bool,
 }
 
 /// Build object metadata from a `HEAD` response. `Content-Length` is the
@@ -1004,6 +1148,31 @@ mod tests {
         assert_eq!(parsed.contents.len(), 2);
         assert_eq!(parsed.contents[0].key, "root/a");
         assert_eq!(parsed.contents[0].size, 12);
+    }
+
+    #[test]
+    fn parses_list_object_versions_xml() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>bucket</Name><Prefix>root/</Prefix><KeyMarker></KeyMarker><VersionIdMarker></VersionIdMarker>
+  <MaxKeys>1000</MaxKeys><IsTruncated>true</IsTruncated>
+  <NextKeyMarker>root/c</NextKeyMarker><NextVersionIdMarker>v9</NextVersionIdMarker>
+  <Version><Key>root/a</Key><VersionId>v1</VersionId><IsLatest>false</IsLatest><Size>12</Size><ETag>&quot;e1&quot;</ETag></Version>
+  <DeleteMarker><Key>root/b</Key><VersionId>v9</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+  <Version><Key>root/c</Key><VersionId>v2</VersionId><IsLatest>true</IsLatest><Size>34</Size><ETag>&quot;e2&quot;</ETag></Version>
+  <DeleteMarker><Key>root/d</Key><VersionId>v10</VersionId><IsLatest>true</IsLatest></DeleteMarker>
+</ListVersionsResult>"#;
+        let parsed: ListVersionsResult = quick_xml::de::from_str(xml).unwrap();
+        assert!(parsed.is_truncated);
+        assert_eq!(parsed.next_key_marker.as_deref(), Some("root/c"));
+        assert_eq!(parsed.next_version_id_marker.as_deref(), Some("v9"));
+        assert_eq!(parsed.versions.len(), 2);
+        assert_eq!(parsed.versions[0].key, "root/a");
+        assert!(!parsed.versions[0].is_latest);
+        assert_eq!(parsed.versions[1].size, 34);
+        assert_eq!(parsed.delete_markers.len(), 2);
+        assert_eq!(parsed.delete_markers[0].version_id, "v9");
+        assert_eq!(parsed.delete_markers[1].key, "root/d");
     }
 
     #[test]

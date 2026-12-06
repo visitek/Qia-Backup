@@ -1426,6 +1426,32 @@ async fn delete_backup_set(state: State<'_, SharedState>) -> Result<usize, Strin
 }
 
 #[tauri::command]
+async fn restore_backup_set(
+    state: State<'_, SharedState>,
+) -> Result<qia_backup::core::retention::RestoreSetSummary, String> {
+    {
+        let status = state.status.lock();
+        if status.running || status.restoring || status.editing {
+            return Err("another backup or restore is already running".into());
+        }
+    }
+    let inner = state.inner().clone();
+    let summary = tauri::async_runtime::spawn_blocking(move || {
+        let cfg = inner.config.lock().clone();
+        config::validate(&cfg).map_err(err)?;
+        let store = new_store(&cfg).map_err(err)?;
+        qia_backup::core::retention::restore_backup_set(&cfg, store.as_ref()).map_err(err)
+    })
+    .await
+    .map_err(err)??;
+    // Restoring can bring back a partial-run marker. Re-align the advertised
+    // partial state with the in-memory tree instead of leaving stale flags.
+    let partial_available = state.partial_tree.is_available();
+    state.status.lock().partial_available = partial_available;
+    Ok(summary)
+}
+
+#[tauri::command]
 fn restore_backup(
     state: State<'_, SharedState>,
     app: AppHandle,
@@ -1923,6 +1949,7 @@ pub fn run() {
             diff_partial_file,
             prune_backups,
             delete_backup_set,
+            restore_backup_set,
             restore_backup,
             restore_backup_entry,
             restore_partial_entry,

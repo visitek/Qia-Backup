@@ -73,6 +73,11 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// Restore objects hidden by S3 delete markers (requires bucket versioning).
+    RestoreSet {
+        #[arg(long)]
+        yes: bool,
+    },
     /// Run the scheduler in the foreground.
     Daemon {
         #[arg(long)]
@@ -271,6 +276,7 @@ fn run_inner(cli: Cli) -> Result<()> {
         Commands::Restore(args) => cmd_restore(args),
         Commands::Prune { dry_run, orphans } => cmd_prune(dry_run, orphans),
         Commands::DeleteSet { yes } => cmd_delete_set(yes),
+        Commands::RestoreSet { yes } => cmd_restore_set(yes),
         Commands::Daemon { interval } => cmd_daemon(interval),
         Commands::Info => cmd_info(),
     }
@@ -714,6 +720,32 @@ fn cmd_delete_set(yes: bool) -> Result<()> {
     }
     let deleted = crate::core::retention::delete_backup_set(&config, store.as_ref())?;
     println!("deleted {deleted} objects");
+    Ok(())
+}
+
+fn cmd_restore_set(yes: bool) -> Result<()> {
+    let config = load_ready()?;
+    config::validate(&config)?;
+    let store = store_for(&config)?;
+    println!(
+        "This will remove S3 delete markers under {} and restore the previous object versions.",
+        config.key_root()
+    );
+    if !yes {
+        print!("Type RESTORE to continue: ");
+        std::io::stdout().flush().ok();
+        let mut input = String::new();
+        std::io::stdin().read_line(&mut input).ok();
+        if input.trim() != "RESTORE" {
+            println!("cancelled");
+            return Ok(());
+        }
+    }
+    let summary = crate::core::retention::restore_backup_set(&config, store.as_ref())?;
+    println!(
+        "removed {} of {} delete markers ({} versions scanned)",
+        summary.delete_markers_removed, summary.delete_markers_found, summary.versions_scanned
+    );
     Ok(())
 }
 

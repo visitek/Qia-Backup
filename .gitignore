@@ -4,3 +4,4 @@
 /gen
 /src-tauri/gen
 /src-tauri/target
+.sessions

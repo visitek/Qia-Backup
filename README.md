@@ -389,9 +389,11 @@ with `docs/iam-policy.json`.
 
 `docs/iam-policy.json` grants only:
 
-- `s3:ListBucket` / `s3:GetBucketLocation` on the bucket
-- `s3:GetObject` / `s3:PutObject` / `s3:DeleteObject` on
-  `YOUR_BUCKET/YOUR_PREFIX/*`
+- `s3:ListBucket` / `s3:ListBucketVersions` / `s3:GetBucketLocation` on the
+  bucket (`ListBucketVersions` is used by **Restore deleted set**)
+- `s3:GetObject` / `s3:PutObject` / `s3:DeleteObject` /
+  `s3:DeleteObjectVersion` on `YOUR_BUCKET/YOUR_PREFIX/*`
+  (`DeleteObjectVersion` is used by **Restore deleted set**)
 
 The app uses virtual-hosted-style requests to the AWS S3 endpoint. It does not
 create or update the bucket and does not require bucket-level
@@ -413,12 +415,17 @@ Keep these points in mind when versioning is enabled:
 - Pruning and **Delete backup set** only delete the current object version.
   S3 creates a delete marker, while noncurrent versions remain and continue to
   be billed.
+- **Restore deleted set** (Backups view, or `restore-set` in the CLI) removes
+  the delete markers under the backup set prefix, which makes the previous
+  object versions current again. It requires `s3:ListBucketVersions` and
+  `s3:DeleteObjectVersion`; without bucket versioning there is nothing to
+  restore.
 - The Dashboard cost estimate counts current objects from the blob index. It
   does not include noncurrent versions, so the AWS bill can be higher.
-- The app cannot browse or restore old object versions by version ID. To
-  recover data that was overwritten or delete-marked, use the S3 console or AWS
-  CLI to restore the relevant version. Recovering a whole old backup record
-  also requires restoring every blob it references.
+- The app cannot browse or restore individual old object versions by version
+  ID. To recover a single overwritten version, use the S3 console or AWS CLI.
+  Recovering a whole old backup record also requires restoring every blob it
+  references.
 - Add an S3 lifecycle rule to expire noncurrent versions after a retention
   window you are comfortable with, otherwise storage can grow indefinitely.
   This includes noncurrent versions of `blobindex.json.lz4` and metadata files.

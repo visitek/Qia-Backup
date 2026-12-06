@@ -568,6 +568,88 @@ pub fn delete_backup_set(config: &AppConfig, store: &dyn BlobStore) -> Result<us
     Ok(deleted)
 }
 
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreSetSummary {
+    pub versions_scanned: usize,
+    pub delete_markers_found: usize,
+    pub delete_markers_removed: usize,
+}
+
+/// Undo a [`delete_backup_set`] on a versioned bucket by removing the delete
+/// markers that hide the previous object versions. This only works while S3
+/// still keeps those versions; objects deleted with versioning suspended or
+/// expired by a lifecycle rule cannot be recovered.
+pub fn restore_backup_set(
+    config: &AppConfig,
+    store: &dyn BlobStore,
+) -> Result<RestoreSetSummary> {
+    let root = config.key_root();
+    let prefix = format!("{}/", root);
+    let mut summary = RestoreSetSummary::default();
+    let mut page = store.list_versions_page(&prefix, None, None, 1000)?;
+    loop {
+        // Fetch the next page before deleting this page's markers. The
+        // continuation markers then always refer to an unmodified listing,
+        // even for backup sets with millions of objects.
+        let next = if page.is_truncated {
+            match (&page.next_key_marker, &page.next_version_id_marker) {
+                (Some(key), version) => Some(store.list_versions_page(
+                    &prefix,
+                    Some(key),
+                    version.as_deref(),
+                    1000,
+                )?),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        summary.versions_scanned += page.versions.len();
+        let markers: Vec<(String, String)> = page
+            .versions
+            .iter()
+            .filter(|version| version.is_delete_marker && !version.version_id.is_empty())
+            .map(|version| (version.key.clone(), version.version_id.clone()))
+            .collect();
+        summary.delete_markers_found += markers.len();
+
+        const WORKERS: usize = 8;
+        for batch in markers.chunks(WORKERS) {
+            let results: Vec<Result<()>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .iter()
+                    .map(|(key, version_id)| {
+                        scope.spawn(move || store.delete_version(key, version_id))
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            Err(BackupError::Store("restore worker panicked".into()))
+                        })
+                    })
+                    .collect()
+            });
+            for result in results {
+                result?;
+            }
+            summary.delete_markers_removed += batch.len();
+        }
+
+        match next {
+            Some(next) => page = next,
+            None => break,
+        }
+    }
+    logging::warn(format!(
+        "restored backup set {root} ({} of {} delete markers removed)",
+        summary.delete_markers_removed, summary.delete_markers_found
+    ));
+    Ok(summary)
+}
+
 pub fn record_summary(record: &BackupRecord) -> String {
     format!(
         "{} files, {} bytes uploaded, complete={}",
@@ -853,5 +935,134 @@ mod tests {
 
         std::fs::remove_dir_all(&src).ok();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    struct VersionedStore {
+        pages: std::sync::Mutex<Vec<crate::core::store::VersionPage>>,
+        deleted: std::sync::Mutex<Vec<(String, String)>>,
+        markers_seen: std::sync::Mutex<Vec<(Option<String>, Option<String>)>>,
+    }
+
+    impl VersionedStore {
+        fn new(pages: Vec<crate::core::store::VersionPage>) -> Self {
+            Self {
+                pages: std::sync::Mutex::new(pages),
+                deleted: std::sync::Mutex::new(Vec::new()),
+                markers_seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl crate::core::store::BlobStore for VersionedStore {
+        fn put(&self, _key: &str, _data: &[u8]) -> Result<()> {
+            unimplemented!()
+        }
+        fn get(&self, _key: &str) -> Result<Vec<u8>> {
+            unimplemented!()
+        }
+        fn get_opt(&self, _key: &str) -> Result<Option<Vec<u8>>> {
+            unimplemented!()
+        }
+        fn head(&self, _key: &str) -> Result<Option<crate::core::store::ObjectInfo>> {
+            unimplemented!()
+        }
+        fn delete(&self, _key: &str) -> Result<()> {
+            unimplemented!()
+        }
+        fn list(&self, _prefix: &str) -> Result<Vec<crate::core::store::ObjectInfo>> {
+            unimplemented!()
+        }
+        fn list_versions_page(
+            &self,
+            _prefix: &str,
+            key_marker: Option<&str>,
+            version_id_marker: Option<&str>,
+            _max_keys: u32,
+        ) -> Result<crate::core::store::VersionPage> {
+            self.markers_seen.lock().unwrap().push((
+                key_marker.map(str::to_string),
+                version_id_marker.map(str::to_string),
+            ));
+            let mut pages = self.pages.lock().unwrap();
+            if pages.is_empty() {
+                Ok(crate::core::store::VersionPage::default())
+            } else {
+                Ok(pages.remove(0))
+            }
+        }
+        fn delete_version(&self, key: &str, version_id: &str) -> Result<()> {
+            self.deleted
+                .lock()
+                .unwrap()
+                .push((key.to_string(), version_id.to_string()));
+            Ok(())
+        }
+        fn describe(&self) -> String {
+            "versioned-test".into()
+        }
+    }
+
+    fn marker(key: &str, version_id: &str) -> crate::core::store::ObjectVersion {
+        crate::core::store::ObjectVersion {
+            key: key.into(),
+            version_id: version_id.into(),
+            is_delete_marker: true,
+            is_latest: true,
+            size: 0,
+        }
+    }
+
+    #[test]
+    fn restore_removes_only_delete_markers() {
+        use crate::core::store::{ObjectVersion, VersionPage};
+        let store = VersionedStore::new(vec![VersionPage {
+            versions: vec![
+                marker("root/a", "dm-a"),
+                ObjectVersion {
+                    key: "root/a".into(),
+                    version_id: "v-a".into(),
+                    is_delete_marker: false,
+                    is_latest: false,
+                    size: 3,
+                },
+                marker("root/b", "dm-b"),
+            ],
+            ..VersionPage::default()
+        }]);
+        let summary = restore_backup_set(&cfg(), &store).unwrap();
+        assert_eq!(summary.versions_scanned, 3);
+        assert_eq!(summary.delete_markers_found, 2);
+        assert_eq!(summary.delete_markers_removed, 2);
+        let deleted = store.deleted.lock().unwrap();
+        assert_eq!(deleted.len(), 2);
+        assert!(deleted.contains(&("root/a".to_string(), "dm-a".to_string())));
+        assert!(deleted.contains(&("root/b".to_string(), "dm-b".to_string())));
+    }
+
+    #[test]
+    fn restore_pages_through_versions_before_deleting() {
+        use crate::core::store::VersionPage;
+        let store = VersionedStore::new(vec![
+            VersionPage {
+                versions: vec![marker("root/a", "dm-a")],
+                next_key_marker: Some("root/a".into()),
+                next_version_id_marker: Some("dm-a".into()),
+                is_truncated: true,
+            },
+            VersionPage {
+                versions: vec![marker("root/b", "dm-b")],
+                ..VersionPage::default()
+            },
+        ]);
+        let summary = restore_backup_set(&cfg(), &store).unwrap();
+        assert_eq!(summary.delete_markers_found, 2);
+        assert_eq!(summary.delete_markers_removed, 2);
+        let calls = store.markers_seen.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0], (None, None));
+        assert_eq!(
+            calls[1],
+            (Some("root/a".to_string()), Some("dm-a".to_string()))
+        );
     }
 }

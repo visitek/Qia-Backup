@@ -415,13 +415,18 @@ function iamPolicyJson(bucket, prefix) {
       {
         Sid: "ListBucketForBackupSet",
         Effect: "Allow",
-        Action: ["s3:ListBucket", "s3:GetBucketLocation"],
+        Action: ["s3:ListBucket", "s3:ListBucketVersions", "s3:GetBucketLocation"],
         Resource: `arn:aws:s3:::${bucket}`,
       },
       {
         Sid: "ReadWriteBackupSetObjects",
         Effect: "Allow",
-        Action: ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+        Action: [
+          "s3:GetObject",
+          "s3:PutObject",
+          "s3:DeleteObject",
+          "s3:DeleteObjectVersion",
+        ],
         Resource: objectResource,
       },
     ],
@@ -998,6 +1003,50 @@ function renderBackups() {
   });
   renderFilesRecords();
   updateDashboard();
+}
+
+// Drop everything the webview derived from the previous S3 state. Used after a
+// restore so no empty or stale backups, files, version counts, diffs or cost
+// estimate survive; loadState() then reloads config, status and history from S3.
+function resetS3DerivedState() {
+  state.backups = [];
+  state.versionCounts = {};
+  state.versionCountsCache.clear();
+  state.versionCountsLoading = false;
+  state.versionCountsPath = "";
+  state.versionCountsRequest += 1;
+  state.filesEntries = [];
+  state.filesRequest += 1;
+  state.filesRecordKey = "";
+  state.filesPath = "";
+  state.filesResolvedRecord = "";
+  state.filesFilter = "";
+  state.filesIgnoredOnly = false;
+  state.filesListingIgnored = false;
+  state.filesLoading = false;
+  state.filesError = "";
+  state.filesNotice = "";
+  state.filesActionBusy = false;
+  state.restorePath = "";
+  state.restorePartial = false;
+  state.restoreVersions = [];
+  state.restoreSelectedKey = "";
+  state.restoreError = "";
+  state.restoreLoading = false;
+  state.restoreRequest += 1;
+  state.fileDiff = null;
+  state.fileDiffRequest += 1;
+  state.contentRequest += 1;
+  state.diff = null;
+  state.diffRecord = null;
+  state.diffFilter = "";
+  state.storageEstimate = null;
+  state.estimateAt = 0;
+  state.estimateError = "";
+  clearRemoveQueue({ render: false });
+  resetVersionCounts();
+  if ($("files-filter")) $("files-filter").value = "";
+  if ($("files-ignored-only")) $("files-ignored-only").checked = false;
 }
 
 async function refreshBackups() {
@@ -2665,12 +2714,36 @@ function bind() {
       toast(`Would keep ${r.recordsKept}, delete ${r.recordsDeleted} records and ${r.objectsDeleted} objects`);
     } catch (e) { toast(String(e), true); }
   });
+  $("restore-set").addEventListener("click", async () => {
+    if (demo) return toast("Preview mode");
+    const ok = await confirmAction({
+      title: "Restore the deleted backup set?",
+      message: "Remove the S3 delete markers that hide this backup set?",
+      detail: "This works only if the bucket kept object versions. The previous object versions become visible again, so backup history should return. The IAM policy needs s3:ListBucketVersions and s3:DeleteObjectVersion. Objects deleted by earlier pruning may also reappear.",
+      confirmLabel: "Restore set",
+      danger: false,
+    });
+    if (!ok) return;
+    try {
+      const summary = await invoke("restore_backup_set");
+      const removed = Number(summary?.deleteMarkersRemoved || 0);
+      if (removed > 0) {
+        toast(`Restored ${removed} object${removed === 1 ? "" : "s"} by removing delete markers`);
+      } else if (Number(summary?.versionsScanned || 0) > 0) {
+        toast("No delete markers found — the backup set is not hidden by versioning");
+      } else {
+        toast("No object versions found — versioning may be off or the versions expired", true);
+      }
+      resetS3DerivedState();
+      await loadState({ quiet: true });
+    } catch (e) { toast(String(e), true); }
+  });
   $("delete-set").addEventListener("click", async () => {
     if (demo) return toast("Preview mode");
     const ok = await confirmAction({
       title: "Delete the entire backup set?",
       message: "Delete every object in this backup set?",
-      detail: "This cannot be undone. All backup records and referenced data will be removed.",
+      detail: "All backup records and referenced data will be removed. With bucket versioning this only adds delete markers, so Restore deleted set can bring them back until the versions expire.",
       confirmLabel: "Delete everything",
       danger: true,
     });
